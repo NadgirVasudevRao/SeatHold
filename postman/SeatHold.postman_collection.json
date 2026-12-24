@@ -1,0 +1,142 @@
+{
+  "info": {
+    "name": "SeatHold — booking flow and safe retries",
+    "description": "Run in order against a disposable SeatHold database. The first request resets keys; the second selects two free seats. One seat remains sold after confirmation. Same-key creation retries return 201 and the original ID/expiry. Confirm/cancel retries return 409. No authentication required. Expiry is covered by the Python tests; a manual expiry check can use hold_minutes: 1 and a lookup after 61 seconds.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {"key": "base_url", "value": "http://localhost:8080"},
+    {"key": "event_id", "value": "seathold-demo"}
+  ],
+  "item": [
+    {
+      "name": "01 — List events and initialize this run",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "pm.collectionVariables.set('confirm_key', pm.variables.replaceIn('{{$guid}}'));",
+          "pm.collectionVariables.set('cancel_key', pm.variables.replaceIn('{{$guid}}'));"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('Events available', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().length).to.be.above(0); });"
+        ]}}
+      ],
+      "request": {"method": "GET", "url": "{{base_url}}/api/events"}
+    },
+    {
+      "name": "02 — Select two available seats",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('Event available', () => pm.response.to.have.status(200));",
+        "const free = pm.response.json().seats.filter(s => s.status === 'available');",
+        "pm.test('At least two available seats', () => pm.expect(free.length).to.be.at.least(2));",
+        "if (free.length < 2) { throw new Error('Use a fresh disposable database'); }",
+        "pm.collectionVariables.set('confirm_seat', free[0].code);",
+        "pm.collectionVariables.set('cancel_seat', free[1].code);"
+      ]}}],
+      "request": {"method": "GET", "url": "{{base_url}}/api/events/{{event_id}}"}
+    },
+    {
+      "name": "03 — Hold first seat using a header key",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "const r = pm.response.json();",
+        "pm.test('Fresh hold', () => { pm.response.to.have.status(201); pm.expect(r.status).to.eql('reserved'); pm.expect(r.replayed).to.eql(false); pm.expect(r.seat_codes).to.eql([pm.collectionVariables.get('confirm_seat')]); });",
+        "pm.collectionVariables.set('confirm_id', r.id);",
+        "pm.collectionVariables.set('confirm_expiry', r.expires_at);"
+      ]}}],
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/api/events/{{event_id}}/reservations",
+        "header": [{"key": "Content-Type", "value": "application/json"}, {"key": "Idempotency-Key", "value": "{{confirm_key}}"}],
+        "body": {"mode": "raw", "raw": "{\"customer_name\":\"Postman Buyer\",\"seat_codes\":[\"{{confirm_seat}}\"],\"hold_minutes\":10}", "options": {"raw": {"language": "json"}}}
+      }
+    },
+    {
+      "name": "04 — Retry identical creation safely",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "const r = pm.response.json();",
+        "pm.test('Same hold, same expiry, replayed', () => { pm.response.to.have.status(201); pm.expect(r.id).to.eql(pm.collectionVariables.get('confirm_id')); pm.expect(r.expires_at).to.eql(pm.collectionVariables.get('confirm_expiry')); pm.expect(r.replayed).to.eql(true); });"
+      ]}}],
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/api/events/{{event_id}}/reservations",
+        "header": [{"key": "Content-Type", "value": "application/json"}, {"key": "Idempotency-Key", "value": "{{confirm_key}}"}],
+        "body": {"mode": "raw", "raw": "{\"customer_name\":\"Postman Buyer\",\"seat_codes\":[\"{{confirm_seat}}\"],\"hold_minutes\":10}", "options": {"raw": {"language": "json"}}}
+      }
+    },
+    {
+      "name": "05 — Confirm first hold",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('Confirmed', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().status).to.eql('confirmed'); });"
+      ]}}],
+      "request": {"method": "POST", "url": "{{base_url}}/api/reservations/{{confirm_id}}/confirm"}
+    },
+    {
+      "name": "06 — Retry creation after confirmation",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "const r = pm.response.json();",
+        "pm.test('Original reservation in current state', () => { pm.response.to.have.status(201); pm.expect(r.id).to.eql(pm.collectionVariables.get('confirm_id')); pm.expect(r.status).to.eql('confirmed'); pm.expect(r.expires_at).to.eql(pm.collectionVariables.get('confirm_expiry')); pm.expect(r.replayed).to.eql(true); });"
+      ]}}],
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/api/events/{{event_id}}/reservations",
+        "header": [{"key": "Content-Type", "value": "application/json"}, {"key": "Idempotency-Key", "value": "{{confirm_key}}"}],
+        "body": {"mode": "raw", "raw": "{\"customer_name\":\"Postman Buyer\",\"seat_codes\":[\"{{confirm_seat}}\"],\"hold_minutes\":10}", "options": {"raw": {"language": "json"}}}
+      }
+    },
+    {
+      "name": "07 — Repeated confirmation is a conflict",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('Terminal state rejected', () => pm.response.to.have.status(409));"
+      ]}}],
+      "request": {"method": "POST", "url": "{{base_url}}/api/reservations/{{confirm_id}}/confirm"}
+    },
+    {
+      "name": "08 — Hold second seat using a body key",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "const r = pm.response.json();",
+        "pm.test('Fresh body-key hold', () => { pm.response.to.have.status(201); pm.expect(r.status).to.eql('reserved'); pm.expect(r.replayed).to.eql(false); });",
+        "pm.collectionVariables.set('cancel_id', r.id);",
+        "pm.collectionVariables.set('cancel_expiry', r.expires_at);"
+      ]}}],
+      "request": {
+        "method": "POST", "url": "{{base_url}}/api/events/{{event_id}}/reservations",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{\"customer_name\":\"Postman Buyer\",\"seat_codes\":[\"{{cancel_seat}}\"],\"hold_minutes\":10,\"idempotency_key\":\"{{cancel_key}}\"}", "options": {"raw": {"language": "json"}}}
+      }
+    },
+    {
+      "name": "09 — Retry the body-key hold",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "const r = pm.response.json();",
+        "pm.test('Body key replays original', () => { pm.response.to.have.status(201); pm.expect(r.id).to.eql(pm.collectionVariables.get('cancel_id')); pm.expect(r.expires_at).to.eql(pm.collectionVariables.get('cancel_expiry')); pm.expect(r.replayed).to.eql(true); });"
+      ]}}],
+      "request": {
+        "method": "POST", "url": "{{base_url}}/api/events/{{event_id}}/reservations",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{\"customer_name\":\"Postman Buyer\",\"seat_codes\":[\"{{cancel_seat}}\"],\"hold_minutes\":10,\"idempotency_key\":\"{{cancel_key}}\"}", "options": {"raw": {"language": "json"}}}
+      }
+    },
+    {
+      "name": "10 — Cancel second hold",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('Cancelled', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().status).to.eql('cancelled'); });"
+      ]}}],
+      "request": {"method": "POST", "url": "{{base_url}}/api/reservations/{{cancel_id}}/cancel"}
+    },
+    {
+      "name": "11 — Inspect retained cancellation history",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('History retained', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().status).to.eql('cancelled'); pm.expect(pm.response.json().seat_codes).to.eql([pm.collectionVariables.get('cancel_seat')]); });"
+      ]}}],
+      "request": {"method": "GET", "url": "{{base_url}}/api/reservations/{{cancel_id}}"}
+    },
+    {
+      "name": "12 — Check sold and released seat states",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "const seats = pm.response.json().seats;",
+        "pm.test('Confirmation sold the first seat', () => { pm.response.to.have.status(200); pm.expect(seats.find(s => s.code === pm.collectionVariables.get('confirm_seat')).status).to.eql('sold'); });",
+        "pm.test('Cancellation released the second seat', () => pm.expect(seats.find(s => s.code === pm.collectionVariables.get('cancel_seat')).status).to.eql('available'));"
+      ]}}],
+      "request": {"method": "GET", "url": "{{base_url}}/api/events/{{event_id}}"}
+    }
+  ]
+}
