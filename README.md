@@ -50,6 +50,12 @@ python scripts/load_reservations.py --buyers 100 --rounds 5
 
 Both commands start local HTTP servers with temporary databases. The tests check state transitions, expiry, multi-seat requests, and competing buyers. The load script compares distinct buyers with same-key retries and checks the stored reservations. For 100 distinct buyers competing for one seat, one success and 99 conflicts is the expected result.
 
+## Performance benchmarks
+
+The [SQLite baseline for v1.0.0](benchmarks/README.md) covers 2,700 requests across 55 local HTTP bursts. In each 100-client race for one seat, one buyer got the hold and the other 99 received HTTP 409. With a shared idempotency key, all 100 requests returned the same reservation.
+
+For 50 clients booking different seats, median burst throughput was 213 requests/s and p95 latency was 207 ms. These are short bursts on a single worker, not sustained production capacity. See the [raw results](benchmarks/sqlite-v1.0.0.json) and [benchmark runner](benchmarks/run.py).
+
 ## Design and limits
 
 - `seathold/main.py` starts a `BEGIN IMMEDIATE` transaction before checking availability. The reservation, seat updates and history links commit together. SQLite permits only one writer at a time; contention can exceed the lock timeout.
