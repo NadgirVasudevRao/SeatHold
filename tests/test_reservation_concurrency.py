@@ -9,9 +9,9 @@ from reservation_harness import burst, isolated_server, verify
 
 class ReservationConcurrencyTests(unittest.TestCase):
     def check_race(self, shared_key, key_in_body=False):
-        with isolated_server() as (base, db_path):
+        with isolated_server() as (base, test_dsn):
             responses, _ = burst(base, "A1", 40, shared_key, key_in_body)
-            verify(base, db_path, "A1", responses, shared_key)
+            verify(base, test_dsn, "A1", responses, shared_key)
 
     def test_distinct_buyers_exactly_one_winner(self):
         self.check_race(shared_key=False)

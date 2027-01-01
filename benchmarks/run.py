@@ -1,4 +1,4 @@
-"""SeatHold SQLite baseline. Run from the repository root on Linux, WSL or macOS."""
+"""SeatHold PostgreSQL benchmark. Run from the repository root on Linux, WSL or macOS."""
 import concurrent.futures as futures
 import hashlib
 import importlib.metadata
@@ -6,7 +6,8 @@ import json
 import math
 import platform
 import random
-import sqlite3
+import psycopg
+import os
 import statistics
 import sys
 import threading
@@ -65,12 +66,12 @@ def run_case(scenario, n, repeat):
                 require(c == 201 and body['status'] == 'reserved' and not body['replayed']
                         and body['seat_codes'] == [seats[i]], 'Independent hold failed')
         owners = {(body['seat_codes'][0], body['id']) for c, body, _ in responses if c == 201}
-        with sqlite3.connect(path) as db:
+        with psycopg.connect(path) as db:
             require(set(db.execute("SELECT code, reservation_id FROM seats WHERE status='reserved'")) == owners,
                     'Stored ownership differs from response')
             require(db.execute('SELECT COUNT(*) FROM reservations').fetchone()[0] == expected == len(owners), 'Hold count')
             require(db.execute('SELECT COUNT(*) FROM reservation_seats').fetchone()[0] == expected, 'Link count')
-            require(not db.execute('PRAGMA foreign_key_check').fetchall(), 'Foreign key violation')
+            require(not db.execute("SELECT 1 FROM seats WHERE status='sold'").fetchall(), 'Unexpected sale')
         return dict(scenario=scenario, clients=n, repeat=repeat, burst_seconds=elapsed, rps=n/elapsed,
                     fresh_holds=expected, statuses=dict(Counter(c for c, _, _ in responses)),
                     samples=[dict(status=c, ms=sec*1000, replayed=body.get('replayed')) for c, body, sec in responses])
@@ -94,10 +95,12 @@ if __name__ == '__main__':
         sys.exit('Choose a new output filename; existing results are never overwritten.')
     files = list((ROOT/'seathold').glob('*.py')) + [ROOT/'scripts/reservation_harness.py', ROOT/'requirements.txt', Path(__file__)]
     meta = dict(os=platform.system(), arch=platform.machine(), python=platform.python_version(),
-                sqlite=sqlite3.sqlite_version, cpu_max=read_limit('cpu.max'), memory_max=read_limit('memory.max'),
-                versions={p:importlib.metadata.version(p) for p in ('fastapi','uvicorn','pydantic','starlette','anyio')},
+                pool=os.getenv('SEATHOLD_POOL', '1'), cpu_max=read_limit('cpu.max'), memory_max=read_limit('memory.max'),
+                versions={p:importlib.metadata.version(p) for p in ('fastapi','uvicorn','pydantic','starlette','anyio','psycopg','psycopg-pool')},
                 sha256={str(f.relative_to(ROOT)):hashlib.sha256(f.read_bytes()).hexdigest() for f in files},
                 rounds=ROUNDS, seed=SEED)
+    with psycopg.connect(os.environ['SEATHOLD_TEST_DSN']) as db:
+        meta['postgres'] = db.info.server_version
     rows = []
     rand = random.Random(SEED)
     for repeat in range(1, ROUNDS+1):

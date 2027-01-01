@@ -12,3 +12,6 @@ starlette==1.6.0
 typing-inspection==0.4.4
 typing_extensions==4.16.0
 uvicorn==0.53.0
+
+psycopg[binary]==3.2.13
+psycopg-pool==3.2.7

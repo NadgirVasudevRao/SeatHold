@@ -1,5 +1,5 @@
-"""HTTP regression tests on disposable databases; no third-party test tools."""
-import sqlite3
+"""HTTP regression tests on disposable databases; unittest and psycopg."""
+import psycopg
 import sys
 import unittest
 from pathlib import Path
@@ -13,7 +13,7 @@ from reservation_harness import ENDPOINT, isolated_server, request
 class ApiTests(unittest.TestCase):
     def setUp(self):
         self.server = isolated_server()
-        self.base, self.db_path = self.server.__enter__()
+        self.base, self.test_dsn = self.server.__enter__()
         self.addCleanup(self.server.__exit__, None, None, None)
 
     def reserve(self, seats=None, key="api-test-key-001", **extra):
@@ -27,9 +27,9 @@ class ApiTests(unittest.TestCase):
         return next(s["status"] for s in event["seats"] if s["code"] == code)
 
     def backdate(self, reservation_id):
-        with sqlite3.connect(self.db_path) as db:
+        with psycopg.connect(self.test_dsn) as db:
             db.execute(
-                "UPDATE reservations SET expires_at=? WHERE id=?",
+                "UPDATE reservations SET expires_at=%s WHERE id=%s",
                 ("2000-01-01T00:00:00+00:00", reservation_id),
             )
 
@@ -40,6 +40,7 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
         _, schema, _ = request(self.base, "/api/openapi.json")
         self.assertEqual(schema["info"]["title"], "SeatHold API")
+        self.assertEqual(schema["info"]["version"], "2.0.0")
         self.assertIn(ENDPOINT.replace("seathold-demo", "{event_id}"), schema["paths"])
         for path in ("/", "/api", "/api/", "/api/redoc", "/api/docs"):
             with urlopen(self.base + path) as response:
@@ -109,9 +110,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.seat("A2"), "available")
         self.assertEqual(self.reserve(["A2", "Z9"], key="atomic-fail-002")[0], 404)
         self.assertEqual(self.seat("A2"), "available")
-        with sqlite3.connect(self.db_path) as db:
+        with psycopg.connect(self.test_dsn) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 1)
-            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM reservation_seats").fetchone()[0], 1)
 
     def test_validation_and_missing_resources(self):
         self.assertEqual(self.reserve(key=None)[0], 400)
