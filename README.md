@@ -45,7 +45,21 @@ Alternatively, import the [Postman collection](postman/SeatHold.postman_collecti
 
 ## Tests and load checks
 
-Stop the development server with Ctrl+C or open another terminal. Use Linux, macOS or WSL with the virtual environment activated. The test harness passes a listening socket to a child process using POSIX file descriptors, so it does not run in native Windows PowerShell. In WSL, create a separate Linux virtual environment rather than reusing the Windows one.
+Stop the development server with Ctrl+C or use another terminal. Use a Python 3.11 virtual environment and a dedicated PostgreSQL test database whose name ends in _test. The harness creates a random schema for each server run and drops that schema on teardown. It keeps POSIX socket handoff on Linux/macOS and starts Uvicorn on an ephemeral localhost port on Windows.
+
+**Windows PowerShell** (run from the repository root with the project virtual environment active):
+
+```powershell
+$env:PGHOST = '127.0.0.1'
+$env:PGPORT = '5432'
+$env:PGUSER = 'postgres'
+$env:PGPASSFILE = "$env:APPDATA\postgresql\pgpass.conf"
+$env:SEATHOLD_TEST_DSN = 'dbname=seathold_test'
+python -m unittest discover -s tests -v
+python scripts/load_reservations.py --buyers 100 --rounds 5
+```
+
+**Linux, macOS or WSL:**
 
 ```sh
 export SEATHOLD_TEST_DSN='dbname=seathold_test'
@@ -53,8 +67,7 @@ python -m unittest discover -s tests -v
 python scripts/load_reservations.py --buyers 100 --rounds 5
 ```
 
-The harness requires a test database with a name ending in `_test` and permission to create schemas. Each server uses its own random schema, dropped on teardown. Tests cover state transitions, atomic multi-seat allocation, expired holds, same-key retries and races between conflicting operations.
-
+Tests cover state transitions, atomic multi-seat allocation, expired holds, same-key retries and races between conflicting operations.
 ## Design and limits
 
 - `seathold/main.py` claims a globally unique idempotency key with `INSERT ... ON CONFLICT DO NOTHING`. A competing insert waits for the winner; a subsequent query under PostgreSQL's default Read Committed isolation retrieves the committed hold. Reusing a key with a different valid payload still replays the current state, as in v1. The header takes precedence over the JSON key.

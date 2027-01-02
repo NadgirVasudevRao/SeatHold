@@ -65,20 +65,31 @@ def test_schema():
 
 @contextmanager
 def isolated_server():
-    """Use an ephemeral port and a private test schema for every run (POSIX)."""
+    """Use a private schema and an isolated localhost Uvicorn server per run."""
     with test_schema() as test_dsn:
         with socket.socket() as listener, tempfile.TemporaryFile(mode="w+") as log:
             listener.bind(("127.0.0.1", 0))
-            listener.listen(1024)
-            base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            port = listener.getsockname()[1]
+            if os.name == "nt":
+                # Windows cannot pass the listening socket to a child with pass_fds.
+                # Release the reserved port and let Uvicorn bind it in the child.
+                listener.close()
+                server_args = ["--host", "127.0.0.1", "--port", str(port)]
+                popen_options = {}
+            else:
+                listener.listen(1024)
+                server_args = ["--fd", str(listener.fileno())]
+                popen_options = {"pass_fds": (listener.fileno(),)}
+
+            base = f"http://127.0.0.1:{port}"
             process = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", "seathold.main:app",
-                 "--fd", str(listener.fileno()), "--workers", "1", "--no-access-log"],
+                 *server_args, "--workers", "1", "--no-access-log"],
                 cwd=ROOT,
                 env={**os.environ, "SEATHOLD_DSN": test_dsn},
-                pass_fds=(listener.fileno(),),
                 stdout=log,
                 stderr=log,
+                **popen_options,
             )
             try:
                 deadline = time.monotonic() + 15
@@ -103,7 +114,6 @@ def isolated_server():
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-
 
 def burst(base, seat, buyers, shared_key=False, key_in_body=False):
     barrier = threading.Barrier(buyers)
