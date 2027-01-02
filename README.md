@@ -1,14 +1,17 @@
 # SeatHold
 
-SeatHold is a FastAPI backend for temporarily reserving event seats. It uses SQLite transactions to handle competing requests and an idempotency key to make reservation creation safe to retry.
+SeatHold is a FastAPI backend for temporarily reserving event seats. It uses PostgreSQL row locks to handle competing requests and an idempotency key to make reservation creation safe to retry.
 
 ## Run locally
 
-Use Python 3.11. From the repository root, run the commands for your shell.
+Use Python 3.11 and a running PostgreSQL server (tested on 16). Create two empty databases named `seathold` and `seathold_test` with your local PostgreSQL role as owner. Using pgAdmin, choose **Databases → Create → Database** twice, or use `createdb seathold` and `createdb seathold_test` if your role can create databases. The application creates tables on startup. It does not read or convert SQLite files; keep any v1 data separately.
+
+The examples use PostgreSQL's local connection defaults. If needed, set `PGHOST`, `PGPORT` and `PGUSER` to match your installation and use PostgreSQL's password file (`pgpass.conf` on Windows or `.pgpass` on Linux). Keep credentials out of source control. Run these commands from the repository root.
 
 **Windows PowerShell**
 
 ```powershell
+$env:SEATHOLD_DSN = 'dbname=seathold'
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m uvicorn seathold.main:app --port 8080
@@ -17,13 +20,14 @@ py -3.11 -m venv .venv
 **Linux, macOS or WSL**
 
 ```sh
+export SEATHOLD_DSN='dbname=seathold'
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m uvicorn seathold.main:app --port 8080
 ```
 
-Open [Swagger UI](http://127.0.0.1:8080/api/docs). A fresh database starts with 80 seats and no reservations for a sample event. The default file is `data/seathold.db`. Set `SEATHOLD_DB_PATH` to choose another file.
+Open [Swagger UI](http://127.0.0.1:8080/api/docs). A fresh database starts with 80 seats and no reservations for a sample event. Use a dedicated database: `SEATHOLD_DSN` is required.
 
 ## Try a reservation
 
@@ -41,24 +45,33 @@ Alternatively, import the [Postman collection](postman/SeatHold.postman_collecti
 
 ## Tests and load checks
 
-Stop the development server with Ctrl+C or open another terminal. Use Linux, macOS or WSL with the virtual environment activated. The test harness passes a listening socket to a child process using POSIX file descriptors, so it does not run in native Windows PowerShell. In WSL, create a separate Linux virtual environment rather than reusing the Windows one.
+Stop the development server with Ctrl+C or use another terminal. Use a Python 3.11 virtual environment and a dedicated PostgreSQL test database whose name ends in _test. The harness creates a random schema for each server run and drops that schema on teardown. It keeps POSIX socket handoff on Linux/macOS and starts Uvicorn on an ephemeral localhost port on Windows.
 
-```sh
+**Windows PowerShell** (run from the repository root with the project virtual environment active):
+
+```powershell
+$env:PGHOST = '127.0.0.1'
+$env:PGPORT = '5432'
+$env:PGUSER = 'postgres'
+$env:PGPASSFILE = "$env:APPDATA\postgresql\pgpass.conf"
+$env:SEATHOLD_TEST_DSN = 'dbname=seathold_test'
 python -m unittest discover -s tests -v
 python scripts/load_reservations.py --buyers 100 --rounds 5
 ```
 
-Both commands start local HTTP servers with temporary databases. The tests check state transitions, expiry, multi-seat requests, and competing buyers. The load script compares distinct buyers with same-key retries and checks the stored reservations. For 100 distinct buyers competing for one seat, one success and 99 conflicts is the expected result.
+**Linux, macOS or WSL:**
 
-## Performance benchmarks
+```sh
+export SEATHOLD_TEST_DSN='dbname=seathold_test'
+python -m unittest discover -s tests -v
+python scripts/load_reservations.py --buyers 100 --rounds 5
+```
 
-The [SQLite baseline for v1.0.0](benchmarks/README.md) covers 2,700 requests across 55 local HTTP bursts. In each 100-client race for one seat, one buyer got the hold and the other 99 received HTTP 409. With a shared idempotency key, all 100 requests returned the same reservation.
-
-For 50 clients booking different seats, median burst throughput was 213 requests/s and p95 latency was 207 ms. These are short bursts on a single worker, not sustained production capacity. See the [raw results](benchmarks/sqlite-v1.0.0.json) and [benchmark runner](benchmarks/run.py).
-
+Tests cover state transitions, atomic multi-seat allocation, expired holds, same-key retries and races between conflicting operations.
 ## Design and limits
 
-- `seathold/main.py` starts a `BEGIN IMMEDIATE` transaction before checking availability. The reservation, seat updates and history links commit together. SQLite permits only one writer at a time; contention can exceed the lock timeout.
-- `seathold/database.py` creates the schema and releases expired holds during booking and availability requests. There is no background worker. Even availability checks take a write lock. Event dates are illustrative, not enforced.
-- `seathold/schemas.py` defines Pydantic models. The creation key may also be supplied in the body as `idempotency_key`; the header takes precedence. Keys are global. Reusing one with a different valid payload returns the existing reservation in its current state rather than rejecting the mismatch.
-- This demo has no authentication, ownership checks or payment processing. Use sample data only.
+- `seathold/main.py` claims a globally unique idempotency key with `INSERT ... ON CONFLICT DO NOTHING`. A competing insert waits for the winner; a subsequent query under PostgreSQL's default Read Committed isolation retrieves the committed hold. Reusing a key with a different valid payload still replays the current state, as in v1. The header takes precedence over the JSON key.
+- For a new key, the transaction locks requested seats in ascending ID order with `SELECT ... FOR UPDATE`. It checks all seats before allocating them. If any are unavailable, the transaction rolls back, including the key claim. Confirm and cancel lock the reservation row and recheck its deadline before changing state.
+- `seathold/database.py` expires due holds and releases seats in one atomic SQL statement before each booking or availability transaction. Cleanup can now persist even when the subsequent request fails. There is no background scheduler. Partial indexes cover pending expiry times and current seat owners.
+- The default connection pool uses 4–10 connections per process. Set `SEATHOLD_POOL=0` for the on-demand connection control. Use the [comparison report](benchmarks/postgres.md) for results, reproduction steps and limitations. The [SQLite report](benchmarks/README.md) documents v1 only.
+- This is a local demo, not a production ticketing service. Event dates are illustrative. There are no accounts, ownership checks or payments. Use sample data only. Lock waits and pool exhaustion can still cause request failures.

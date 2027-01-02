@@ -29,7 +29,7 @@ Requests/s is the median of five burst rates, with the slowest and fastest rate 
 
 ## How to reproduce
 
-Use a clean checkout of the linked commit. Copy this `benchmarks/` folder into the repository root. On Windows use WSL with a Linux Python 3.11 installation and a checkout in the Linux filesystem. The existing server harness requires POSIX socket inheritance. Run from the repository root:
+Use the [SQLite checkout with its matching benchmark runner](https://github.com/NadgirVasudevRao/SeatHold/tree/f9f7f4c551da0cdc812ac004e566f6f19521e1c4). The PostgreSQL branch has a different runner. On Windows use WSL with a Linux Python 3.11 installation and a checkout in the Linux filesystem. The existing server harness requires POSIX socket inheritance. Run from the repository root:
 
 ```sh
 python3.11 -m venv .venv

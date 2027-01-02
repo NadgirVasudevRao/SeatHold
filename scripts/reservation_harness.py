@@ -1,11 +1,15 @@
-"""Real-HTTP concurrency checks; never connects to the application's database."""
+"""Real-HTTP concurrency checks; uses a fresh schema on a dedicated test database."""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
 import socket
-import sqlite3
+import uuid
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 import subprocess
 import sys
 import tempfile
@@ -47,22 +51,45 @@ def request(base, path, payload=None, key=None):
 
 
 @contextmanager
+def test_schema():
+    dsn = os.environ['SEATHOLD_TEST_DSN']
+    name = 'test_' + uuid.uuid4().hex
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        require(admin.info.dbname.endswith('_test'), 'Use a dedicated database ending in _test')
+        admin.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(name)))
+        try:
+            yield make_conninfo(dsn, options=f'-c search_path={name}')
+        finally:
+            admin.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(name)))
+
+
+@contextmanager
 def isolated_server():
-    """Use a reserved ephemeral port and a fresh DB for every run (Linux/POSIX)."""
-    with tempfile.TemporaryDirectory(prefix="seathold-test-") as directory:
-        db_path = Path(directory) / "reservations.db"
+    """Use a private schema and an isolated localhost Uvicorn server per run."""
+    with test_schema() as test_dsn:
         with socket.socket() as listener, tempfile.TemporaryFile(mode="w+") as log:
             listener.bind(("127.0.0.1", 0))
-            listener.listen(1024)
-            base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            port = listener.getsockname()[1]
+            if os.name == "nt":
+                # Windows cannot pass the listening socket to a child with pass_fds.
+                # Release the reserved port and let Uvicorn bind it in the child.
+                listener.close()
+                server_args = ["--host", "127.0.0.1", "--port", str(port)]
+                popen_options = {}
+            else:
+                listener.listen(1024)
+                server_args = ["--fd", str(listener.fileno())]
+                popen_options = {"pass_fds": (listener.fileno(),)}
+
+            base = f"http://127.0.0.1:{port}"
             process = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", "seathold.main:app",
-                 "--fd", str(listener.fileno()), "--workers", "1", "--no-access-log"],
+                 *server_args, "--workers", "1", "--no-access-log"],
                 cwd=ROOT,
-                env={**os.environ, "SEATHOLD_DB_PATH": str(db_path)},
-                pass_fds=(listener.fileno(),),
+                env={**os.environ, "SEATHOLD_DSN": test_dsn},
                 stdout=log,
                 stderr=log,
+                **popen_options,
             )
             try:
                 deadline = time.monotonic() + 15
@@ -75,7 +102,7 @@ def isolated_server():
                                 break
                     except (OSError, TimeoutError):
                         time.sleep(0.05)
-                yield base, db_path
+                yield base, test_dsn
             except BaseException:
                 log.seek(0)
                 print(log.read(), file=sys.stderr)
@@ -87,7 +114,6 @@ def isolated_server():
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-
 
 def burst(base, seat, buyers, shared_key=False, key_in_body=False):
     barrier = threading.Barrier(buyers)
@@ -106,7 +132,7 @@ def burst(base, seat, buyers, shared_key=False, key_in_body=False):
     return responses, time.perf_counter() - start
 
 
-def verify(base, db_path, seat, responses, shared_key):
+def verify(base, test_dsn, seat, responses, shared_key):
     statuses = Counter(code for code, _, _ in responses)
     expected = {201: len(responses)} if shared_key else {201: 1, 409: len(responses) - 1}
     require(dict(statuses) == expected, f"Unexpected statuses: {dict(statuses)}; wanted {expected}")
@@ -134,23 +160,23 @@ def verify(base, db_path, seat, responses, shared_key):
     )
     require(code == 201 and replay == {**original, "replayed": True},
             "Sequential retry did not return the original reservation")
-    with sqlite3.connect(db_path) as db:
+    with psycopg.connect(test_dsn) as db:
         seat_row = db.execute(
-            "SELECT id, status, reservation_id FROM seats WHERE event_id=? AND code=?",
+            "SELECT id, status, reservation_id FROM seats WHERE event_id=%s AND code=%s",
             ("seathold-demo", seat),
         ).fetchone()
         require(seat_row is not None and seat_row[1:] == ("reserved", original["id"]),
                 f"Incorrect seat ownership: {seat_row}")
         links = db.execute(
-            "SELECT reservation_id FROM reservation_seats WHERE seat_id=?", (seat_row[0],)
+            "SELECT reservation_id FROM reservation_seats WHERE seat_id=%s", (seat_row[0],)
         ).fetchall()
         require(links == [(original["id"],)], f"Duplicate reservation links: {links}")
         rows = db.execute(
-            "SELECT id, status FROM reservations WHERE idempotency_key LIKE ?",
+            "SELECT id, status FROM reservations WHERE idempotency_key LIKE %s",
             (f"test-{seat}-%",),
         ).fetchall()
         require(rows == [(original["id"], "reserved")],
                 f"Losing requests or retries persisted extra reservations: {rows}")
-        require(db.execute("PRAGMA foreign_key_check").fetchall() == [],
-                "Foreign key integrity failure")
+        require(db.execute("SELECT count(*) FROM seats WHERE reservation_id=%s", (original["id"],)).fetchone()[0] == 1,
+                "Unexpected ownership count")
     return statuses

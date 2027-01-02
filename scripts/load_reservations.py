@@ -24,10 +24,10 @@ def main():
     args = parser.parse_args()
     reports = []
     for round_number in range(1, args.rounds + 1):
-        with isolated_server() as (base, db_path):
+        with isolated_server() as (base, test_dsn):
             for seat, shared in [("A1", False), ("A2", True)]:
                 responses, elapsed = burst(base, seat, args.buyers, shared)
-                statuses = verify(base, db_path, seat, responses, shared)
+                statuses = verify(base, test_dsn, seat, responses, shared)
                 latency = sorted(duration * 1000 for _, _, duration in responses)
                 report = {
                     "round": round_number,

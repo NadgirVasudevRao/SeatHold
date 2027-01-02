@@ -1,1 +1,1 @@
-"""SeatHold: a small SQLite seat-reservation backend."""
+"""SeatHold: a small PostgreSQL seat-reservation backend."""
